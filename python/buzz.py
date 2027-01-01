@@ -34,7 +34,10 @@ BUTTON_NAMES = ('red', 'yellow', 'green', 'orange', 'blue')
 
 
 class Event(NamedTuple):
-    """One button going down or up."""
+    """One button going down or up.
+
+    Events from one report have the same time: they can't be put in order.
+    """
     player: int    # 0-3
     button: int    # RED, YELLOW, GREEN, ORANGE or BLUE
     pressed: bool  # False when released
@@ -67,9 +70,10 @@ def _api(dll, name, restype, *argtypes):
     return function
 
 
-_kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-_hid = ctypes.WinDLL('hid', use_last_error=True)
-_cfgmgr = ctypes.WinDLL('cfgmgr32')
+_SYSTEM32 = 0x800  # LOAD_LIBRARY_SEARCH_SYSTEM32: never load a planted copy
+_kernel32 = ctypes.WinDLL('kernel32', use_last_error=True, winmode=_SYSTEM32)
+_hid = ctypes.WinDLL('hid', use_last_error=True, winmode=_SYSTEM32)
+_cfgmgr = ctypes.WinDLL('cfgmgr32', winmode=_SYSTEM32)
 
 _HANDLE, _DWORD, _BOOL = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
 _PTR = ctypes.c_void_p
@@ -109,11 +113,20 @@ _ERROR_IO_INCOMPLETE = 996
 _ERROR_OPERATION_ABORTED = 995
 _WAIT_TIMEOUT = 258
 _WAIT_FAILED = 0xFFFFFFFF
+_CR_BUFFER_SMALL = 26
 _INPUT_LENGTH = 6  # report ID, X, Y, three button bytes
 
 
 def _error():
     return ctypes.WinError(ctypes.get_last_error())
+
+
+def _new_event():
+    """A manual-reset event, initially unset."""
+    event = _CreateEvent(None, True, False, None)
+    if not event:
+        raise _error()
+    return event
 
 
 def _is_buzz(path):
@@ -135,12 +148,16 @@ def find():
     guid = _GUID()
     _GetHidGuid(ctypes.byref(guid))
     size = wintypes.ULONG()
-    if _ListSize(ctypes.byref(size), ctypes.byref(guid), None, 0):
-        raise OSError('cannot list HID devices')
-    # The paths of all present HID devices, as a double-null-terminated list.
-    paths = ctypes.create_unicode_buffer(size.value)
-    if _List(ctypes.byref(guid), None, paths, size, 0):
-        raise OSError('cannot list HID devices')
+    while True:  # the list can grow between sizing and reading it
+        if _ListSize(ctypes.byref(size), ctypes.byref(guid), None, 0):
+            raise OSError('cannot list HID devices')
+        # All present HID device paths, as a double-null-terminated list.
+        paths = ctypes.create_unicode_buffer(size.value)
+        result = _List(ctypes.byref(guid), None, paths, size, 0)
+        if result == 0:
+            break
+        if result != _CR_BUFFER_SMALL:
+            raise OSError('cannot list HID devices')
     return [path for path in paths[:].split('\0') if path and _is_buzz(path)]
 
 
@@ -158,7 +175,7 @@ class BuzzSet:
     def __init__(self, index=0):
         """Open the index-th connected set (0 = first) with its LEDs off."""
         paths = find()
-        if index >= len(paths):
+        if not 0 <= index < len(paths):
             raise OSError('no Buzz! controllers found')
         self._handle = _CreateFile(
             paths[index], _GENERIC_READ_WRITE, _SHARE_READ_WRITE, None,
@@ -168,9 +185,9 @@ class BuzzSet:
         _SetInputBuffers(self._handle, 64)  # queue presses while busy
         self._buffer = ctypes.create_string_buffer(_INPUT_LENGTH)
         # Separate OVERLAPPED structures, so reads and writes don't clash.
-        self._reader = _Overlapped(hEvent=_CreateEvent(None, True, False, None))
-        self._writer = _Overlapped(hEvent=_CreateEvent(None, True, False, None))
-        self._stop = _CreateEvent(None, True, False, None)  # set by close()
+        self._reader = _Overlapped(hEvent=_new_event())
+        self._writer = _Overlapped(hEvent=_new_event())
+        self._stop = _new_event()  # set by close()
         self._pending = False  # a ReadFile is still in progress
         self._read_lock = threading.Lock()   # guards reads and state
         self._write_lock = threading.Lock()  # guards LED writes
@@ -179,7 +196,11 @@ class BuzzSet:
         self._closed = False
         self.state = 0  # bit (player * 5 + button) is set while held
         self.last_report = b''
-        self.set_leds(0)
+        try:
+            self.set_leds(0)
+        except OSError:
+            self.close()
+            raise
 
     def read(self, timeout=None):
         """Wait for buttons to change and return a list of Events.
@@ -285,7 +306,9 @@ class BuzzSet:
             if _GetResult(self._handle, ctypes.byref(self._reader),
                           ctypes.byref(count), False):
                 self._pending = False
-                return self._buffer.raw[:count.value]
+                if count.value < _INPUT_LENGTH:
+                    raise OSError('Buzz! sent a short input report')
+                return self._buffer.raw
             error = ctypes.get_last_error()
             if error == _ERROR_IO_INCOMPLETE:
                 return None

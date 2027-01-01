@@ -22,7 +22,7 @@ export class BuzzBase {
   /**
    * Adds a listener.
    * @param {'press'|'release'|'disconnect'} name
-   * @param {Function} handler press and release receive {player, button}
+   * @param {Function} handler press and release receive {player, button, time}
    * @returns {this} so that calls can be chained
    */
   on(name, handler) {
@@ -32,8 +32,9 @@ export class BuzzBase {
 
   /** Whether a button, e.g. 'red', is currently held. */
   isPressed(player, button) {
-    const bit = player * BUTTONS.length + BUTTONS.indexOf(button);
-    return Boolean(this.state >> bit & 1);
+    const index = BUTTONS.indexOf(button);
+    if (index < 0) throw new RangeError(`Unknown button: ${button}`);
+    return Boolean(this.state >> (player * BUTTONS.length + index) & 1);
   }
 
   /**
@@ -50,17 +51,23 @@ export class BuzzBase {
     for (const handler of this.#handlers[name]) handler(value);
   }
 
-  /** Emits one event for each button changed by an input report. */
+  /**
+   * Emits one event for each button changed by an input report. Events from
+   * one report share a time (performance.now()): they can't be put in order.
+   */
   handleReport(data) {
-    // data[0] and data[1] are the unused X and Y axes.
+    // data[0] and data[1] are the unused X and Y axes; the top four bits of
+    // data[4] are a vendor-defined field.
     const state = data[2] | data[3] << 8 | (data[4] & 0x0f) << 16;
     const changed = state ^ this.state;
     this.state = state;
+    const time = performance.now();
     for (let bit = 0; bit < PLAYERS * BUTTONS.length; bit++) {
       if (!(changed >> bit & 1)) continue;
       this.emit(state >> bit & 1 ? 'press' : 'release', {
         player: Math.floor(bit / BUTTONS.length),
         button: BUTTONS[bit % BUTTONS.length],
+        time,
       });
     }
   }

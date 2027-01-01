@@ -48,6 +48,12 @@ HID game controller.
 ## Quick start
 
 Clone the repository, then run the demo for your language from its folder.
+Tested on Windows 11.
+
+```powershell
+git clone https://github.com/MiguelCaldasMSOrg/BuzzForWindows
+cd BuzzForWindows
+```
 
 ### C
 
@@ -130,9 +136,12 @@ The LEDs are set together with a 4-bit mask: bit *n* lights player *n*, so
 - **Presses are queued** while your code is busy (up to 64 reports in C, C# and
   Python). Call `flush` before opening a new question so that early presses
   don't count. In JavaScript, ignore events until you're ready for answers.
-- **Who buzzed first:** take the first red press you receive. Timestamps show
-  when your program read a report, not when the button was pressed.
-- **Closing** a set turns its LEDs off.
+- **Who buzzed first:** take the first red press you receive. Presses in the
+  same report can't be put in order (events just list them by player), so treat
+  them as a tie: they share a `Timestamp` or `time`, or one mask in C. Times
+  show when your program read a report, not when the button was pressed.
+- **Closing** a set turns its LEDs off. If a program is killed before closing
+  (e.g. Ctrl+C in C, C# or Node.js), LEDs may stay on until it is opened again.
 
 ## Threads
 
@@ -186,9 +195,9 @@ int main(void)
 | `void buzz_cancel(buzz *dev)` | Makes waiting and later reads return `-1`; see [Threads](#threads). |
 | `void buzz_close(buzz *dev)` | Turns the LEDs off and frees the set; `NULL` is ignored. |
 
-Use `BUZZ_BIT(player, button)` with `BUZZ_RED` … `BUZZ_BLUE` to test the mask.
-New presses are `state & ~previous`. Link with `hid` and `cfgmgr32` (MSVC does
-this automatically).
+Add `buzz.c` and `buzz.h` to your project and link `hid` and `cfgmgr32` (MSVC
+does this automatically). Use `BUZZ_BIT(player, button)` with `BUZZ_RED` …
+`BUZZ_BLUE` to test the mask. New presses are `state & ~previous`.
 
 ### C#
 
@@ -216,8 +225,9 @@ using (var buzz = BuzzSet.Open())
 
 A `BuzzEvent` has `Player`, `Button` (`BuzzButton.Red`, `Yellow`, `Green`,
 `Orange` or `Blue`), `Pressed` and `Timestamp` (`Stopwatch` ticks). Failed reads
-and writes throw `IOException`. `BuzzSet.cs` also compiles for .NET Framework
-and .NET Standard 2.0, so it should work in Unity (not tested there).
+and writes throw `IOException`. Copy `BuzzSet.cs` into your project; it also
+compiles for .NET Framework and .NET Standard 2.0, so it should work in Unity
+(not tested there).
 
 ### Python
 
@@ -243,9 +253,13 @@ with BuzzSet() as buzz:
 
 An `Event` has `player`, `button` (`RED`, `YELLOW`, `GREEN`, `ORANGE` or `BLUE`;
 names in `BUTTON_NAMES`), `pressed` and `time` (`time.perf_counter()`).
-`last_report` holds the latest raw report, for debugging.
+`last_report` holds the latest raw report, for debugging. Copy `buzz.py` next to
+your script.
 
 ### JavaScript
+
+Copy `protocol.js` with `buzz-node.js` (needs Node.js 16+, tested with 22, and
+`npm install node-hid`) or with `buzz-web.js`.
 
 Node.js:
 
@@ -272,9 +286,9 @@ document.querySelector('#connect').onclick = async () => {
 | Member | Node.js | Browser |
 | --- | --- | --- |
 | `BuzzSet.open()` | `open(index = 0)`; throws if there is none | Opens the first set; returns a Promise and asks permission the first time |
-| `on('press' \| 'release', handler)` | Handler gets `{player, button}` | Same |
+| `on('press' \| 'release', handler)` | Handler gets `{player, button, time}` (`performance.now()`) | Same |
 | `on('disconnect', handler)` | Handler gets the error | No argument |
-| `isPressed(player, button)`, `state` | `button` is `'red'`, `'yellow'`, `'green'`, `'orange'` or `'blue'` | Same |
+| `isPressed(player, button)`, `state` | `button` is `'red'`, `'yellow'`, `'green'`, `'orange'` or `'blue'`; others throw | Same |
 | `setLeds(mask)` | Immediate | Returns a Promise |
 | `close()` | Turns the LEDs off and releases the set | Returns a Promise |
 | `find()` | Device paths of the connected sets | Not available |
@@ -293,7 +307,7 @@ and node-hid omits it from input reports.)
 | --- | --- |
 | 0 | Report ID, `0x00` |
 | 1–2 | X and Y axes (unused) |
-| 3–5 | Button mask, little-endian (see [Buttons and LEDs](#buttons-and-leds)); top 4 bits of byte 5 unused |
+| 3–5 | Button mask, little-endian (see [Buttons and LEDs](#buttons-and-leds)); the top 4 bits of byte 5 are a vendor field that reads `0xF` |
 
 **Output report** (8 bytes):
 

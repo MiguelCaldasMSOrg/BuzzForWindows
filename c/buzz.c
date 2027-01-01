@@ -27,8 +27,8 @@ struct buzz {
     BYTE input[INPUT_LENGTH];  /* filled by the pending read */
     int pending;               /* a ReadFile is still in progress */
     uint32_t state;            /* mask of held buttons last reported */
-    SRWLOCK open_lock;         /* held shared by every call, so buzz_close
-                                  can wait until none is running */
+    SRWLOCK open_lock;         /* held shared by calls that use the set, so
+                                  buzz_close can wait until none is running */
     SRWLOCK read_lock;         /* guards reader, input, pending and state */
     SRWLOCK write_lock;        /* guards writer */
 };
@@ -58,19 +58,23 @@ static HANDLE open_handle(int index)
     HANDLE handle = INVALID_HANDLE_VALUE;
     GUID guid;
     ULONG length;
-    wchar_t *list, *path;
+    CONFIGRET result;
+    wchar_t *list = NULL, *path;
 
-    /* The paths of all present HID devices, as a double-null-terminated
-       list of strings. */
+    /* The paths of all present HID devices, as a double-null-terminated list
+       of strings. It can grow between sizing and reading it, so retry. */
     HidD_GetHidGuid(&guid);
-    if (CM_Get_Device_Interface_List_SizeW(&length, &guid, NULL,
-            CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS)
-        return handle;
-    list = malloc(length * sizeof *list);
-    if (!list)
-        return handle;
-    if (CM_Get_Device_Interface_ListW(&guid, NULL, list, length,
-            CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS) {
+    do {
+        free(list);
+        list = NULL;
+        if (CM_Get_Device_Interface_List_SizeW(&length, &guid, NULL,
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS ||
+            !(list = malloc(length * sizeof *list)))
+            return handle;
+        result = CM_Get_Device_Interface_ListW(&guid, NULL, list, length,
+                     CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+    } while (result == CR_BUFFER_SMALL);
+    if (result == CR_SUCCESS) {
         for (path = list; *path; path += wcslen(path) + 1) {
             if (is_buzz(path) && index-- == 0) {
                 handle = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
@@ -98,8 +102,13 @@ buzz *buzz_open(int index)
     dev->cancelled = CreateEventW(NULL, TRUE, FALSE, NULL);
     dev->reader.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     dev->writer.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    HidD_SetNumInputBuffers(dev->handle, 64); /* queue presses while busy */
-    buzz_set_leds(dev, 0);
+    /* Queue presses while the program is busy (the default is 32). */
+    (void)HidD_SetNumInputBuffers(dev->handle, 64);
+    if (!dev->cancelled || !dev->reader.hEvent || !dev->writer.hEvent ||
+        buzz_set_leds(dev, 0) != 0) {
+        buzz_close(dev);
+        return NULL;
+    }
     return dev;
 }
 
@@ -172,7 +181,7 @@ int buzz_read(buzz *dev, uint32_t *state, int timeout_ms)
         if (timeout_ms >= 0) { /* only for the time that is left */
             ULONGLONG elapsed = GetTickCount64() - start;
             wait = elapsed < (ULONGLONG)timeout_ms
-                       ? (DWORD)(timeout_ms - elapsed) : 0;
+                       ? (DWORD)((ULONGLONG)timeout_ms - elapsed) : 0;
         }
         waited = WaitForMultipleObjects(2, events, FALSE, wait);
         if (waited == WAIT_TIMEOUT) {

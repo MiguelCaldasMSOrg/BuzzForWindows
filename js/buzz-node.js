@@ -34,7 +34,12 @@ export class BuzzSet extends BuzzBase {
     // node-hid already strips the report ID from input reports.
     device.on('data', data => this.handleReport(data));
     device.on('error', error => this.emit('disconnect', error));
-    this.setLeds(0);
+    try {
+      this.setLeds(0);
+    } catch (error) {
+      device.close();
+      throw error;
+    }
   }
 
   send(report) {

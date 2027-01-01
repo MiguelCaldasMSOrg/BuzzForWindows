@@ -17,11 +17,24 @@ using Microsoft.Win32.SafeHandles;
 namespace BuzzControllers
 {
     /// <summary>A buzzer's buttons, in the order the hardware reports them.</summary>
-    public enum BuzzButton { Red, Yellow, Green, Orange, Blue }
+    public enum BuzzButton
+    {
+        /// <summary>The big red button.</summary>
+        Red,
+        /// <summary>The yellow answer button.</summary>
+        Yellow,
+        /// <summary>The green answer button.</summary>
+        Green,
+        /// <summary>The orange answer button.</summary>
+        Orange,
+        /// <summary>The blue answer button.</summary>
+        Blue
+    }
 
     /// <summary>One button going down or up.</summary>
-    public struct BuzzEvent
+    public readonly struct BuzzEvent
     {
+        /// <summary>Creates an event, e.g. to simulate a button press in a test.</summary>
         public BuzzEvent(int player, BuzzButton button, bool pressed, long timestamp)
         {
             Player = player;
@@ -32,10 +45,14 @@ namespace BuzzControllers
 
         /// <summary>Buzzer number, 0-3.</summary>
         public int Player { get; }
+        /// <summary>The button that changed.</summary>
         public BuzzButton Button { get; }
         /// <summary>True when pressed, false when released.</summary>
         public bool Pressed { get; }
-        /// <summary>When the report was read, as Stopwatch.GetTimestamp().</summary>
+        /// <summary>
+        /// When the report was read, as Stopwatch.GetTimestamp(). Events from one
+        /// report share it: they can't be put in order.
+        /// </summary>
         public long Timestamp { get; }
 
         /// <summary>For logging, e.g. "player 1 Red down".</summary>
@@ -55,7 +72,9 @@ namespace BuzzControllers
     /// </remarks>
     public sealed class BuzzSet : IDisposable
     {
+        /// <summary>Buzzers in a set.</summary>
         public const int Players = 4;
+        /// <summary>Buttons on each buzzer.</summary>
         public const int Buttons = 5;
         private const int InputLength = 6;  // report ID, X, Y, three button bytes
         private const int OutputLength = 8; // report ID, 0, four LEDs, 0, 0
@@ -81,12 +100,22 @@ namespace BuzzControllers
             _disposeEvent = CreateEventW(IntPtr.Zero, true, false, IntPtr.Zero);
             _readSignals = new[] { _disposeEvent, _readEvent };
             // Unmanaged memory never moves while an overlapped transfer is running.
-            _reader = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Overlapped)));
-            _writer = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Overlapped)));
+            _reader = Marshal.AllocHGlobal(Marshal.SizeOf<Overlapped>());
+            _writer = Marshal.AllocHGlobal(Marshal.SizeOf<Overlapped>());
             _input = Marshal.AllocHGlobal(InputLength);
             _output = Marshal.AllocHGlobal(OutputLength);
             HidD_SetNumInputBuffers(_handle, 64); // queue presses while busy
-            SetLeds(0);
+            try
+            {
+                if (_readEvent == IntPtr.Zero || _writeEvent == IntPtr.Zero || _disposeEvent == IntPtr.Zero)
+                    throw new IOException("Buzz!: cannot create events");
+                SetLeds(0);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         /// <summary>Mask of held buttons: bit (player * 5 + button).</summary>
@@ -110,10 +139,17 @@ namespace BuzzControllers
         public static IReadOnlyList<string> Find()
         {
             HidD_GetHidGuid(out Guid guid);
-            if (CM_Get_Device_Interface_List_SizeW(out int length, ref guid, IntPtr.Zero, 0) != 0)
-                throw new IOException("Cannot list HID devices");
-            var buffer = new char[length];
-            if (CM_Get_Device_Interface_ListW(ref guid, IntPtr.Zero, buffer, length, 0) != 0)
+            char[] buffer;
+            int result;
+            do // the list can grow between sizing and reading it
+            {
+                if (CM_Get_Device_Interface_List_SizeW(out int length, ref guid, IntPtr.Zero, 0) != 0)
+                    throw new IOException("Cannot list HID devices");
+                buffer = new char[length];
+                result = CM_Get_Device_Interface_ListW(ref guid, IntPtr.Zero, buffer, length, 0);
+            }
+            while (result == 26); // CR_BUFFER_SMALL
+            if (result != 0)
                 throw new IOException("Cannot list HID devices");
 
             var found = new List<string>();
@@ -122,7 +158,7 @@ namespace BuzzControllers
                 // Zero access is enough to read the IDs, and works for any HID device.
                 using (var handle = CreateFileW(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
                 {
-                    var a = new Attributes { Size = Marshal.SizeOf(typeof(Attributes)) };
+                    var a = new Attributes { Size = Marshal.SizeOf<Attributes>() };
                     // Sony, with either of the Buzz! product IDs.
                     if (!handle.IsInvalid && HidD_GetAttributes(handle, ref a)
                         && a.VendorId == 0x054C && (a.ProductId == 0x0002 || a.ProductId == 0x1000))
@@ -143,14 +179,17 @@ namespace BuzzControllers
         /// <param name="timeoutMs">
         /// Timeout.Infinite (-1) waits forever; 0 only polls, e.g. once per frame.
         /// </param>
+        /// <exception cref="ArgumentOutOfRangeException">timeoutMs is below -1.</exception>
         /// <exception cref="IOException">The set failed or was unplugged.</exception>
         /// <exception cref="ObjectDisposedException">The set was disposed.</exception>
         public IReadOnlyList<BuzzEvent> Read(int timeoutMs = Timeout.Infinite)
         {
+            if (timeoutMs < Timeout.Infinite)
+                throw new ArgumentOutOfRangeException(nameof(timeoutMs));
             Enter();
             try
             {
-                var watch = Stopwatch.StartNew();
+                long start = Stopwatch.GetTimestamp(); // no allocation when polling
                 while (true)
                 {
                     lock (_readLock)
@@ -161,7 +200,12 @@ namespace BuzzControllers
                                 return events;
                         }
                     // Wait without the lock, so other threads can use the set.
-                    int wait = timeoutMs < 0 ? Timeout.Infinite : (int)Math.Max(0, timeoutMs - watch.ElapsedMilliseconds);
+                    int wait = Timeout.Infinite;
+                    if (timeoutMs >= 0)
+                    {
+                        long elapsed = (Stopwatch.GetTimestamp() - start) * 1000 / Stopwatch.Frequency;
+                        wait = (int)Math.Max(0, timeoutMs - elapsed);
+                    }
                     switch (WaitForMultipleObjects(2, _readSignals, false, unchecked((uint)wait)))
                     {
                         case 0: // Dispose was called
@@ -215,7 +259,10 @@ namespace BuzzControllers
             }
         }
 
-        /// <summary>Turns the LEDs off and releases the set.</summary>
+        /// <summary>
+        /// Turns the LEDs off and releases the set. Safe from any thread; waiting
+        /// reads are woken first.
+        /// </summary>
         public void Dispose()
         {
             lock (_callLock)
@@ -338,7 +385,8 @@ namespace BuzzControllers
         private static IOException Error() =>
             new IOException("Buzz!: " + new Win32Exception(Marshal.GetLastWin32Error()).Message);
 
-        // Win32 OVERLAPPED and HIDD_ATTRIBUTES, then the functions used above.
+        // Win32 OVERLAPPED and HIDD_ATTRIBUTES, then the functions used above. The
+        // DLLs load only from System32, never from the program's own folder.
         [StructLayout(LayoutKind.Sequential)]
         private struct Overlapped
         {
@@ -354,37 +402,37 @@ namespace BuzzControllers
             public ushort VendorId, ProductId, VersionNumber;
         }
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern SafeFileHandle CreateFileW(string name, uint access, int share, IntPtr security, int disposition, int flags, IntPtr template);
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern IntPtr CreateEventW(IntPtr security, bool manualReset, bool initialState, IntPtr name);
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool ResetEvent(IntPtr handle);
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool CloseHandle(IntPtr handle);
-        [DllImport("kernel32.dll", SetLastError = true)]
+        [DllImport("kernel32.dll", SetLastError = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool ReadFile(SafeFileHandle file, IntPtr buffer, int length, IntPtr read, IntPtr overlapped);
-        [DllImport("kernel32.dll", SetLastError = true)]
+        [DllImport("kernel32.dll", SetLastError = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool WriteFile(SafeFileHandle file, IntPtr buffer, int length, IntPtr written, IntPtr overlapped);
-        [DllImport("kernel32.dll", SetLastError = true)]
+        [DllImport("kernel32.dll", SetLastError = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint WaitForMultipleObjects(int count, IntPtr[] handles, bool waitAll, uint milliseconds);
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool SetEvent(IntPtr handle);
-        [DllImport("kernel32.dll", SetLastError = true)]
+        [DllImport("kernel32.dll", SetLastError = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool GetOverlappedResult(SafeFileHandle file, IntPtr overlapped, out int transferred, bool wait);
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool CancelIoEx(SafeFileHandle file, IntPtr overlapped);
-        [DllImport("hid.dll")]
+        [DllImport("hid.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern void HidD_GetHidGuid(out Guid guid);
-        [DllImport("hid.dll")]
+        [DllImport("hid.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [return: MarshalAs(UnmanagedType.U1)]
         private static extern bool HidD_GetAttributes(SafeFileHandle device, ref Attributes attributes);
-        [DllImport("hid.dll")]
+        [DllImport("hid.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [return: MarshalAs(UnmanagedType.U1)]
         private static extern bool HidD_SetNumInputBuffers(SafeFileHandle device, int count);
-        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int CM_Get_Device_Interface_List_SizeW(out int length, ref Guid guid, IntPtr deviceId, int flags);
-        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int CM_Get_Device_Interface_ListW(ref Guid guid, IntPtr deviceId, [Out] char[] buffer, int length, int flags);
     }
 }

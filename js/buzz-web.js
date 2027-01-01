@@ -26,6 +26,9 @@ export class BuzzSet extends BuzzBase {
    * @returns {Promise<BuzzSet>}
    */
   static async open() {
+    if (!navigator.hid) {
+      throw new Error('WebHID needs Chrome or Edge, over https or localhost');
+    }
     // A device the user already allowed opens without asking again.
     let device = (await navigator.hid.getDevices()).find(isBuzz);
     device ??= (await navigator.hid.requestDevice({
@@ -34,7 +37,12 @@ export class BuzzSet extends BuzzBase {
     if (!device) throw new Error('No Buzz! controllers selected');
     if (!device.opened) await device.open();
     const set = new BuzzSet(device);
-    await set.setLeds(0);
+    try {
+      await set.setLeds(0);
+    } catch (error) {
+      await set.close();
+      throw error;
+    }
     return set;
   }
 
