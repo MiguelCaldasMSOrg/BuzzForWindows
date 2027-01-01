@@ -51,7 +51,7 @@ Clone the repository, then run the demo for your language from its folder.
 Tested on Windows 11.
 
 ```powershell
-git clone https://github.com/MiguelCaldasMSOrg/BuzzForWindows
+git clone https://github.com/miguelcaldasorg/BuzzForWindows
 cd BuzzForWindows
 ```
 
