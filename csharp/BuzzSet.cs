@@ -107,7 +107,7 @@ namespace BuzzControllers
                 using (var handle = CreateFileW(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
                 {
                     var a = new Attributes { Size = Marshal.SizeOf(typeof(Attributes)) };
-                    // Sony's wired set (0x0002) or wireless receiver (0x1000).
+                    // Sony, with either of the Buzz! product IDs.
                     if (!handle.IsInvalid && HidD_GetAttributes(handle, ref a)
                         && a.VendorId == 0x054C && (a.ProductId == 0x0002 || a.ProductId == 0x1000))
                         found.Add(path);

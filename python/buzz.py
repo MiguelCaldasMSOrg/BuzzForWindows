@@ -22,7 +22,7 @@ from ctypes import wintypes
 from typing import NamedTuple
 
 VENDOR_ID = 0x054C              # Sony
-PRODUCT_IDS = (0x0002, 0x1000)  # wired set, wireless receiver
+PRODUCT_IDS = (0x0002, 0x1000)  # Buzz! (tested: 0x1000)
 
 PLAYERS = 4
 BUTTONS = 5

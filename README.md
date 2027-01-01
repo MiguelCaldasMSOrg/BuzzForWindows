@@ -36,13 +36,13 @@ and each one lights up.
 A *set* is one USB device serving four buzzers. Each buzzer has a big red button,
 four colour buttons (blue, orange, green and yellow) and an LED.
 
-| USB ID | Set | Status |
-| --- | --- | --- |
-| `054C:1000` | Wireless Buzz! receiver | Tested: all 20 buttons and 4 LEDs |
-| `054C:0002` | Wired Buzz! controllers | Same protocol in the Linux driver; not tested here |
+| USB ID | Status |
+| --- | --- |
+| `054C:1000` | Tested with a wired set: all 20 buttons and 4 LEDs |
+| `054C:0002` | Supported (same protocol in the Linux driver), but not tested |
 
-The tested receiver calls itself **Buzz** (by **Namtai**) and shows up in Windows
-as a HID game controller.
+The tested set calls itself **Buzz** (by **Namtai**) and shows up in Windows as a
+HID game controller.
 
 ## Quick start
 
@@ -292,7 +292,6 @@ driver uses the same LED report and button order.
 - **No Buzz! controllers found:** check that the set is plugged in. Its hardware
   IDs in Device Manager should include `VID_054C&PID_1000` or
   `VID_054C&PID_0002`.
-- **A wireless buzzer does nothing:** check its batteries.
 - **The browser can't connect:** use Chrome or Edge, and `http://localhost` or
   `https`, not `file://`.
 

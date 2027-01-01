@@ -6,7 +6,7 @@
 //
 // SPDX-License-Identifier: Unlicense
 export const VENDOR_ID = 0x054c; // Sony
-export const PRODUCT_IDS = [0x0002, 0x1000]; // wired set, wireless receiver
+export const PRODUCT_IDS = [0x0002, 0x1000]; // Buzz! (tested: 0x1000)
 export const PLAYERS = 4;
 // In the order the hardware reports them.
 export const BUTTONS = ['red', 'yellow', 'green', 'orange', 'blue'];
