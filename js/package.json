@@ -1,0 +1,17 @@
+{
+  "name": "buzz-controllers",
+  "version": "1.0.0",
+  "description": "PlayStation Buzz! controllers for Node.js and browsers",
+  "type": "module",
+  "license": "Unlicense",
+  "exports": {
+    ".": "./buzz-node.js",
+    "./web": "./buzz-web.js"
+  },
+  "scripts": {
+    "demo": "node demo-node.js"
+  },
+  "dependencies": {
+    "node-hid": "^3.5.0"
+  }
+}

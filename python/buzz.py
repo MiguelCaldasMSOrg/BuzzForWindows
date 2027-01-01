@@ -1,0 +1,261 @@
+"""PlayStation Buzz! controllers on Windows.
+
+Uses Windows' own HID driver through ctypes: no driver, SDK or pip packages.
+A "set" is one USB device serving four buzzers (players 0-3), each with a big
+red button, four colour buttons and an LED.
+
+    from buzz import BuzzSet, RED
+
+    with BuzzSet() as buzz:
+        while True:
+            for event in buzz.read():
+                if event.pressed and event.button == RED:
+                    buzz.set_leds(1 << event.player)
+
+Needs Python 3.8 or later.
+
+SPDX-License-Identifier: Unlicense
+"""
+import ctypes
+import time
+from ctypes import wintypes
+from typing import NamedTuple
+
+VENDOR_ID = 0x054C              # Sony
+PRODUCT_IDS = (0x0002, 0x1000)  # wired set, wireless receiver
+
+PLAYERS = 4
+BUTTONS = 5
+# Button numbers, in the order the hardware reports them.
+RED, YELLOW, GREEN, ORANGE, BLUE = range(BUTTONS)
+BUTTON_NAMES = ('red', 'yellow', 'green', 'orange', 'blue')
+
+
+class Event(NamedTuple):
+    """One button going down or up."""
+    player: int    # 0-3
+    button: int    # RED, YELLOW, GREEN, ORANGE or BLUE
+    pressed: bool  # False when released
+    time: float    # time.perf_counter() when read
+
+
+# Win32 structures and functions used below.
+class _GUID(ctypes.Structure):
+    _fields_ = [('Data1', wintypes.DWORD), ('Data2', wintypes.WORD),
+                ('Data3', wintypes.WORD), ('Data4', ctypes.c_ubyte * 8)]
+
+
+class _Attributes(ctypes.Structure):
+    _fields_ = [('Size', wintypes.ULONG), ('VendorID', wintypes.USHORT),
+                ('ProductID', wintypes.USHORT),
+                ('VersionNumber', wintypes.USHORT)]
+
+
+class _Overlapped(ctypes.Structure):
+    _fields_ = [('Internal', ctypes.c_size_t),
+                ('InternalHigh', ctypes.c_size_t),
+                ('Offset', wintypes.DWORD), ('OffsetHigh', wintypes.DWORD),
+                ('hEvent', wintypes.HANDLE)]
+
+
+def _api(dll, name, restype, *argtypes):
+    """Look up a DLL function and declare its signature."""
+    function = getattr(dll, name)
+    function.restype, function.argtypes = restype, argtypes
+    return function
+
+
+_kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+_hid = ctypes.WinDLL('hid', use_last_error=True)
+_cfgmgr = ctypes.WinDLL('cfgmgr32')
+
+_HANDLE, _DWORD, _BOOL = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
+_PTR = ctypes.c_void_p
+_CreateFile = _api(_kernel32, 'CreateFileW', _HANDLE, wintypes.LPCWSTR,
+                   _DWORD, _DWORD, _PTR, _DWORD, _DWORD, _HANDLE)
+_CreateEvent = _api(_kernel32, 'CreateEventW', _HANDLE, _PTR, _BOOL, _BOOL,
+                    wintypes.LPCWSTR)
+_ResetEvent = _api(_kernel32, 'ResetEvent', _BOOL, _HANDLE)
+_CloseHandle = _api(_kernel32, 'CloseHandle', _BOOL, _HANDLE)
+_ReadFile = _api(_kernel32, 'ReadFile', _BOOL, _HANDLE, _PTR, _DWORD, _PTR,
+                 _PTR)
+_WriteFile = _api(_kernel32, 'WriteFile', _BOOL, _HANDLE, _PTR, _DWORD, _PTR,
+                  _PTR)
+_Wait = _api(_kernel32, 'WaitForSingleObject', _DWORD, _HANDLE, _DWORD)
+_GetResult = _api(_kernel32, 'GetOverlappedResult', _BOOL, _HANDLE, _PTR,
+                  _PTR, _BOOL)
+_CancelIoEx = _api(_kernel32, 'CancelIoEx', _BOOL, _HANDLE, _PTR)
+_GetHidGuid = _api(_hid, 'HidD_GetHidGuid', None, _PTR)
+_GetAttributes = _api(_hid, 'HidD_GetAttributes', wintypes.BOOLEAN, _HANDLE,
+                      _PTR)
+_SetInputBuffers = _api(_hid, 'HidD_SetNumInputBuffers', wintypes.BOOLEAN,
+                        _HANDLE, wintypes.ULONG)
+_ListSize = _api(_cfgmgr, 'CM_Get_Device_Interface_List_SizeW', _DWORD, _PTR,
+                 _PTR, wintypes.LPCWSTR, wintypes.ULONG)
+_List = _api(_cfgmgr, 'CM_Get_Device_Interface_ListW', _DWORD, _PTR,
+             wintypes.LPCWSTR, _PTR, wintypes.ULONG, wintypes.ULONG)
+
+_INVALID_HANDLE = _HANDLE(-1).value
+_GENERIC_READ_WRITE = 0xC0000000
+_SHARE_READ_WRITE = 3
+_OPEN_EXISTING = 3
+_FLAG_OVERLAPPED = 0x40000000
+_ERROR_IO_PENDING = 997
+_WAIT_TIMEOUT = 258
+_INPUT_LENGTH = 6  # report ID, X, Y, three button bytes
+
+
+def _error():
+    return ctypes.WinError(ctypes.get_last_error())
+
+
+def _is_buzz(path):
+    """Whether this HID device path belongs to a Buzz! set."""
+    # Zero access is enough to read the IDs, and works for any HID device.
+    handle = _CreateFile(path, 0, _SHARE_READ_WRITE, None, _OPEN_EXISTING, 0,
+                         None)
+    if handle == _INVALID_HANDLE:
+        return False
+    attributes = _Attributes(ctypes.sizeof(_Attributes))
+    ok = _GetAttributes(handle, ctypes.byref(attributes))
+    _CloseHandle(handle)
+    return (bool(ok) and attributes.VendorID == VENDOR_ID
+            and attributes.ProductID in PRODUCT_IDS)
+
+
+def find():
+    """Return the device paths of the connected Buzz! sets."""
+    guid = _GUID()
+    _GetHidGuid(ctypes.byref(guid))
+    size = wintypes.ULONG()
+    if _ListSize(ctypes.byref(size), ctypes.byref(guid), None, 0):
+        raise OSError('cannot list HID devices')
+    # The paths of all present HID devices, as a double-null-terminated list.
+    paths = ctypes.create_unicode_buffer(size.value)
+    if _List(ctypes.byref(guid), None, paths, size, 0):
+        raise OSError('cannot list HID devices')
+    return [path for path in paths[:].split('\0') if path and _is_buzz(path)]
+
+
+class BuzzSet:
+    """One set of four buzzers. Use it in a "with" block. Not thread-safe.
+
+    state is a mask of the held buttons: bit (player * 5 + button).
+    last_report is the latest raw input report, for debugging.
+    """
+
+    def __init__(self, index=0):
+        """Open the index-th connected set (0 = first) with its LEDs off."""
+        paths = find()
+        if index >= len(paths):
+            raise OSError('no Buzz! controllers found')
+        self._handle = _CreateFile(
+            paths[index], _GENERIC_READ_WRITE, _SHARE_READ_WRITE, None,
+            _OPEN_EXISTING, _FLAG_OVERLAPPED, None)
+        if self._handle == _INVALID_HANDLE:
+            raise _error()
+        _SetInputBuffers(self._handle, 64)  # queue presses while busy
+        self._buffer = ctypes.create_string_buffer(_INPUT_LENGTH)
+        # Separate OVERLAPPED structures, so reads and writes don't clash.
+        self._reader = _Overlapped(hEvent=_CreateEvent(None, True, False, None))
+        self._writer = _Overlapped(hEvent=_CreateEvent(None, True, False, None))
+        self._pending = False  # a ReadFile is still in progress
+        self.state = 0  # bit (player * 5 + button) is set while held
+        self.last_report = b''
+        self.set_leds(0)
+
+    def read(self, timeout=None):
+        """Wait for buttons to change and return a list of Events.
+
+        timeout is in seconds: None waits forever, 0 only polls. Returns []
+        if nothing changed in time. Raises OSError if the set is unplugged.
+        """
+        deadline = None if timeout is None else time.perf_counter() + timeout
+        while True:
+            # Short waits so that Ctrl+C keeps working.
+            wait = 0.1
+            if deadline is not None:
+                wait = min(wait, max(0.0, deadline - time.perf_counter()))
+            report = self._read_report(int(wait * 1000))
+            if report is not None:
+                events = self._update(report)
+                if events:
+                    return events
+            elif deadline is not None and time.perf_counter() >= deadline:
+                return []
+
+    def flush(self):
+        """Drop queued presses, e.g. just before showing a new question."""
+        while (report := self._read_report(0)) is not None:
+            self._update(report)
+
+    def is_pressed(self, player, button):
+        """Whether a button was held at the last read."""
+        return bool(self.state >> (player * BUTTONS + button) & 1)
+
+    def set_leds(self, mask):
+        """Bit n of mask lights player n's LED: 0b0101 lights 0 and 2."""
+        leds = (0xFF if mask >> p & 1 else 0 for p in range(PLAYERS))
+        report = bytes([0, 0, *leds, 0, 0])  # report ID 0 + 7 bytes
+        _ResetEvent(self._writer.hEvent)
+        written = _DWORD()
+        if (not _WriteFile(self._handle, report, len(report), None,
+                           ctypes.byref(self._writer))
+                and ctypes.get_last_error() != _ERROR_IO_PENDING):
+            raise _error()
+        if not _GetResult(self._handle, ctypes.byref(self._writer),
+                          ctypes.byref(written), True):
+            raise _error()
+
+    def close(self):
+        """Turn the LEDs off and release the device."""
+        if self._handle is None:
+            return
+        try:
+            self.set_leds(0)
+        except OSError:
+            pass  # already unplugged
+        if self._pending:
+            # The driver must let go of the input buffer before it is freed.
+            _CancelIoEx(self._handle, ctypes.byref(self._reader))
+            _GetResult(self._handle, ctypes.byref(self._reader),
+                       ctypes.byref(_DWORD()), True)
+        for handle in (self._reader.hEvent, self._writer.hEvent, self._handle):
+            _CloseHandle(handle)
+        self._handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _read_report(self, timeout_ms):
+        """Return the next input report, or None if none came in time."""
+        # A read that times out stays pending, so no report is ever lost.
+        if not self._pending:
+            _ResetEvent(self._reader.hEvent)
+            if (not _ReadFile(self._handle, self._buffer, _INPUT_LENGTH, None,
+                              ctypes.byref(self._reader))
+                    and ctypes.get_last_error() != _ERROR_IO_PENDING):
+                raise _error()
+            self._pending = True
+        if _Wait(self._reader.hEvent, timeout_ms) == _WAIT_TIMEOUT:
+            return None
+        self._pending = False
+        count = _DWORD()
+        if not _GetResult(self._handle, ctypes.byref(self._reader),
+                          ctypes.byref(count), False):
+            raise _error()
+        return self._buffer.raw[:count.value]
+
+    def _update(self, report):
+        """Turn a raw report into the Events since the previous one."""
+        self.last_report = report
+        # Bytes 3-5 are a little-endian 20-bit mask; the rest is unused.
+        state = int.from_bytes(report[3:6], 'little') & 0xFFFFF
+        changed, self.state = state ^ self.state, state
+        now = time.perf_counter()
+        return [Event(bit // BUTTONS, bit % BUTTONS, bool(state >> bit & 1),
+                      now)
+                for bit in range(PLAYERS * BUTTONS) if changed >> bit & 1]

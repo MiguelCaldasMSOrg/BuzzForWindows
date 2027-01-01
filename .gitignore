@@ -1,0 +1,10 @@
+# Windows
+Thumbs.db
+desktop.ini
+
+# Editors and IDEs
+.vs/
+.vscode/
+.idea/
+
+*.log

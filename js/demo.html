@@ -1,0 +1,60 @@
+<!doctype html>
+<!--
+  demo.html - press the red button on all four buzzers; each one lights up.
+  Serve this folder (python -m http.server) and open it in Chrome or Edge.
+  SPDX-License-Identifier: Unlicense
+-->
+<meta charset="utf-8">
+<title>Buzz! test</title>
+<style>
+  body { font: 18px system-ui; margin: 2em; }
+  #players { display: flex; gap: 1em; margin: 1em 0; }
+  .player { border: 3px solid #999; border-radius: 8px; padding: 1em; width: 8em; }
+  .player.lit { border-color: red; background: #fee; }
+</style>
+<h1>Buzz! test</h1>
+<button id="connect">Connect Buzz!</button>
+<p id="status">Press the red button on every buzzer; each one lights up.</p>
+<div id="players"></div>
+<script type="module">
+  import {BuzzSet, BUTTONS} from './buzz-web.js';
+
+  // One box per buzzer.
+  const players = [0, 1, 2, 3].map(player => {
+    const box = document.createElement('div');
+    box.className = 'player';
+    document.querySelector('#players').append(box);
+    return box;
+  });
+  const status = document.querySelector('#status');
+
+  // Shows the held buttons, with a red border around lit buzzers.
+  function render(buzz, lit) {
+    players.forEach((box, player) => {
+      const held = BUTTONS.filter(button => buzz.isPressed(player, button));
+      box.textContent = `Player ${player + 1}: ${held.join(' ') || '-'}`;
+      box.classList.toggle('lit', Boolean(lit >> player & 1));
+    });
+  }
+
+  // WebHID only shows its device picker in response to a click.
+  document.querySelector('#connect').onclick = async () => {
+    try {
+      const buzz = await BuzzSet.open();
+      let lit = 0;
+      status.textContent = 'Connected.';
+      document.querySelector('#connect').disabled = true;
+      render(buzz, lit);
+      buzz
+        .on('press', async ({player, button}) => {
+          if (button === 'red') await buzz.setLeds(lit |= 1 << player);
+          if (lit === 0b1111) status.textContent = 'All four buzzers work!';
+          render(buzz, lit);
+        })
+        .on('release', () => render(buzz, lit))
+        .on('disconnect', () => status.textContent = 'Controllers unplugged.');
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  };
+</script>

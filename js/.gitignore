@@ -1,0 +1,4 @@
+node_modules/
+
+# Not committed: a lock file records the package registry of whoever made it.
+package-lock.json

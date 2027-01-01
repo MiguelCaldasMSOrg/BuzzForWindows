@@ -1,0 +1,10 @@
+# Compiler and linker output
+*.exe
+*.dll
+*.obj
+*.o
+*.lib
+*.a
+*.exp
+*.pdb
+*.ilk
