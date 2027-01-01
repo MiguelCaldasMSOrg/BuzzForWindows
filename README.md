@@ -13,6 +13,7 @@ that you copy into your project.
 - [Quick start](#quick-start)
 - [Buttons and LEDs](#buttons-and-leds)
 - [Writing a game](#writing-a-game)
+- [Threads](#threads)
 - [API reference](#api-reference)
 - [USB protocol](#usb-protocol)
 - [Troubleshooting](#troubleshooting)
@@ -131,9 +132,28 @@ The LEDs are set together with a 4-bit mask: bit *n* lights player *n*, so
   don't count. In JavaScript, ignore events until you're ready for answers.
 - **Who buzzed first:** take the first red press you receive. Timestamps show
   when your program read a report, not when the button was pressed.
-- **Threads:** the C, C# and Python objects aren't thread-safe; use each from one
-  thread.
 - **Closing** a set turns its LEDs off.
+
+## Threads
+
+The C, C# and Python libraries are thread-safe:
+
+- Any thread may call any function on a set, without your own locking.
+- LEDs can be set, and `flush` called, while another thread waits in a read.
+- If several threads read the same set, each change goes to only one of them.
+
+To stop a thread that is waiting in a read:
+
+| Language | Call | The waiting read |
+| --- | --- | --- |
+| C | `buzz_cancel(dev)`, join the thread, then `buzz_close(dev)` | Returns `-1` |
+| C# | `Dispose()` | Throws `ObjectDisposedException` |
+| Python | `close()` | Raises `OSError` |
+
+In C, no thread may start a new call on a set once `buzz_close` has begun.
+
+JavaScript runs your code and the library on one thread, so there is nothing to
+synchronise.
 
 ## API reference
 
@@ -160,9 +180,10 @@ int main(void)
 | Function | Description |
 | --- | --- |
 | `buzz *buzz_open(int index)` | Opens set `index` (0 = first) with its LEDs off; `NULL` if there is none. |
-| `int buzz_read(buzz *dev, uint32_t *state, int timeout_ms)` | Waits for a change: `1` with the held buttons in `*state`, `0` on timeout, `-1` on error (e.g. unplugged). Timeout `0` polls; negative waits forever. |
+| `int buzz_read(buzz *dev, uint32_t *state, int timeout_ms)` | Waits for a change: `1` with the held buttons in `*state`, `0` on timeout, `-1` on error (e.g. unplugged) or after `buzz_cancel`. Timeout `0` polls; negative waits forever. |
 | `uint32_t buzz_flush(buzz *dev)` | Discards queued changes and returns the held buttons. |
 | `int buzz_set_leds(buzz *dev, unsigned mask)` | Sets the LEDs; returns `0`, or `-1` on failure. |
+| `void buzz_cancel(buzz *dev)` | Makes waiting and later reads return `-1`; see [Threads](#threads). |
 | `void buzz_close(buzz *dev)` | Turns the LEDs off and frees the set; `NULL` is ignored. |
 
 Use `BUZZ_BIT(player, button)` with `BUZZ_RED` … `BUZZ_BLUE` to test the mask.
@@ -191,7 +212,7 @@ using (var buzz = BuzzSet.Open())
 | `Flush()` | Discards queued changes. |
 | `IsPressed(player, button)`, `State` | Held buttons. |
 | `SetLeds(mask)` | Sets the LEDs. |
-| `Dispose()` | Turns the LEDs off and releases the set. |
+| `Dispose()` | Turns the LEDs off and releases the set; a waiting `Read` throws. |
 
 A `BuzzEvent` has `Player`, `Button` (`BuzzButton.Red`, `Yellow`, `Green`,
 `Orange` or `Blue`), `Pressed` and `Timestamp` (`Stopwatch` ticks). Failed reads
@@ -218,7 +239,7 @@ with BuzzSet() as buzz:
 | `flush()` | Discards queued changes. |
 | `is_pressed(player, button)`, `state` | Held buttons. |
 | `set_leds(mask)` | Sets the LEDs. |
-| `close()` | Turns the LEDs off and releases the set (`with` does this). |
+| `close()` | Turns the LEDs off and releases the set (`with` does this); a waiting `read` raises. |
 
 An `Event` has `player`, `button` (`RED`, `YELLOW`, `GREEN`, `ORANGE` or `BLUE`;
 names in `BUTTON_NAMES`), `pressed` and `time` (`time.perf_counter()`).

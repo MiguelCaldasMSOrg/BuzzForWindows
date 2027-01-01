@@ -22,10 +22,15 @@
 
 struct buzz {
     HANDLE handle;
+    HANDLE cancelled;          /* set by buzz_cancel to stop reads */
     OVERLAPPED reader, writer; /* separate, so reads and writes don't clash */
     BYTE input[INPUT_LENGTH];  /* filled by the pending read */
     int pending;               /* a ReadFile is still in progress */
     uint32_t state;            /* mask of held buttons last reported */
+    SRWLOCK open_lock;         /* held shared by every call, so buzz_close
+                                  can wait until none is running */
+    SRWLOCK read_lock;         /* guards reader, input, pending and state */
+    SRWLOCK write_lock;        /* guards writer */
 };
 
 /* Whether this HID device path belongs to a Buzz! set. */
@@ -81,7 +86,7 @@ static HANDLE open_handle(int index)
 
 buzz *buzz_open(int index)
 {
-    buzz *dev = calloc(1, sizeof *dev);
+    buzz *dev = calloc(1, sizeof *dev); /* zeroed SRW locks are ready */
 
     if (!dev)
         return NULL;
@@ -90,6 +95,7 @@ buzz *buzz_open(int index)
         free(dev);
         return NULL;
     }
+    dev->cancelled = CreateEventW(NULL, TRUE, FALSE, NULL);
     dev->reader.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     dev->writer.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     HidD_SetNumInputBuffers(dev->handle, 64); /* queue presses while busy */
@@ -97,27 +103,33 @@ buzz *buzz_open(int index)
     return dev;
 }
 
-/* Waits up to timeout_ms for the next input report. Returns 1 if dev->input
-   holds a new one, 0 on timeout, -1 on error. A read that times out is left
-   pending rather than cancelled, so a later report is never lost. */
-static int read_report(buzz *dev, DWORD timeout_ms)
+/* Takes one input report if there is one, without waiting: returns 1 if
+   dev->input holds it, 0 if none has arrived yet, or -1 on error. A read is
+   left pending, so no report is ever lost. Call with read_lock held. */
+static int read_report(buzz *dev)
 {
     DWORD count;
 
-    if (!dev->pending) {
-        ResetEvent(dev->reader.hEvent);
-        if (!ReadFile(dev->handle, dev->input, INPUT_LENGTH, NULL,
-                      &dev->reader) && GetLastError() != ERROR_IO_PENDING)
+    for (;;) {
+        if (!dev->pending) {
+            /* ReadFile resets the event before it starts. */
+            if (!ReadFile(dev->handle, dev->input, INPUT_LENGTH, NULL,
+                          &dev->reader) && GetLastError() != ERROR_IO_PENDING)
+                return -1;
+            dev->pending = 1;
+        }
+        if (GetOverlappedResult(dev->handle, &dev->reader, &count, FALSE)) {
+            dev->pending = 0;
+            return count < INPUT_LENGTH ? -1 : 1;
+        }
+        if (GetLastError() == ERROR_IO_INCOMPLETE)
+            return 0;
+        dev->pending = 0;
+        /* Windows cancels a read when the thread that started it exits;
+           then just start another. */
+        if (GetLastError() != ERROR_OPERATION_ABORTED)
             return -1;
-        dev->pending = 1;
     }
-    if (WaitForSingleObject(dev->reader.hEvent, timeout_ms) == WAIT_TIMEOUT)
-        return 0;
-    dev->pending = 0;
-    if (!GetOverlappedResult(dev->handle, &dev->reader, &count, FALSE) ||
-        count < INPUT_LENGTH)
-        return -1;
-    return 1;
 }
 
 /* Bytes 3-5 are a little-endian mask, 5 buttons x 4 players = 20 bits;
@@ -130,36 +142,66 @@ static uint32_t decode(const BYTE *report)
 int buzz_read(buzz *dev, uint32_t *state, int timeout_ms)
 {
     ULONGLONG start = GetTickCount64();
+    HANDLE events[2];
+    int result = -1;
 
-    for (;;) {
-        DWORD wait = INFINITE;
-        uint32_t decoded;
-        int result;
+    AcquireSRWLockShared(&dev->open_lock);
+    events[0] = dev->cancelled;
+    events[1] = dev->reader.hEvent;
+    while (WaitForSingleObject(dev->cancelled, 0) == WAIT_TIMEOUT) {
+        DWORD wait = INFINITE, waited;
+        int report;
 
-        if (timeout_ms >= 0) { /* wait only for the time that is left */
+        /* Take queued reports until one changes a button. */
+        AcquireSRWLockExclusive(&dev->read_lock);
+        while ((report = read_report(dev)) == 1) {
+            uint32_t decoded = decode(dev->input);
+
+            if (decoded != dev->state) {
+                *state = dev->state = decoded;
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&dev->read_lock);
+        if (report != 0) {
+            result = report;
+            break;
+        }
+
+        /* Wait without read_lock, so other threads can use the set. */
+        if (timeout_ms >= 0) { /* only for the time that is left */
             ULONGLONG elapsed = GetTickCount64() - start;
             wait = elapsed < (ULONGLONG)timeout_ms
                        ? (DWORD)(timeout_ms - elapsed) : 0;
         }
-        result = read_report(dev, wait);
-        if (result <= 0)
-            return result;
-        decoded = decode(dev->input);
-        if (decoded != dev->state) { /* skip reports that change nothing */
-            *state = dev->state = decoded;
-            return 1;
+        waited = WaitForMultipleObjects(2, events, FALSE, wait);
+        if (waited == WAIT_TIMEOUT) {
+            result = 0;
+            break;
         }
+        if (waited == WAIT_FAILED)
+            break;
     }
+    ReleaseSRWLockShared(&dev->open_lock);
+    return result;
 }
 
 uint32_t buzz_flush(buzz *dev)
 {
-    while (read_report(dev, 0) == 1)
+    uint32_t held;
+
+    AcquireSRWLockShared(&dev->open_lock);
+    AcquireSRWLockExclusive(&dev->read_lock);
+    while (read_report(dev) == 1)
         dev->state = decode(dev->input);
-    return dev->state;
+    held = dev->state;
+    ReleaseSRWLockExclusive(&dev->read_lock);
+    ReleaseSRWLockShared(&dev->open_lock);
+    return held;
 }
 
-int buzz_set_leds(buzz *dev, unsigned mask)
+/* Call with write_lock held, or when no other thread can be using dev. */
+static int write_leds(buzz *dev, unsigned mask)
 {
     BYTE report[OUTPUT_LENGTH] = {0};
     DWORD written;
@@ -176,17 +218,38 @@ int buzz_set_leds(buzz *dev, unsigned mask)
                ? 0 : -1;
 }
 
+int buzz_set_leds(buzz *dev, unsigned mask)
+{
+    int result;
+
+    AcquireSRWLockShared(&dev->open_lock);
+    AcquireSRWLockExclusive(&dev->write_lock);
+    result = write_leds(dev, mask);
+    ReleaseSRWLockExclusive(&dev->write_lock);
+    ReleaseSRWLockShared(&dev->open_lock);
+    return result;
+}
+
+void buzz_cancel(buzz *dev)
+{
+    SetEvent(dev->cancelled);
+}
+
 void buzz_close(buzz *dev)
 {
     DWORD count;
 
     if (!dev)
         return;
-    buzz_set_leds(dev, 0);
+    buzz_cancel(dev);                         /* wake waiting reads, then */
+    AcquireSRWLockExclusive(&dev->open_lock); /* wait for calls to finish */
+    write_leds(dev, 0);
     if (dev->pending) { /* the driver must let go of dev->input first */
         CancelIoEx(dev->handle, &dev->reader);
         GetOverlappedResult(dev->handle, &dev->reader, &count, TRUE);
     }
+    ReleaseSRWLockExclusive(&dev->open_lock);
+    CloseHandle(dev->cancelled);
     CloseHandle(dev->reader.hEvent);
     CloseHandle(dev->writer.hEvent);
     CloseHandle(dev->handle);
